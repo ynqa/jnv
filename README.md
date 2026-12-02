@@ -216,6 +216,17 @@ it will be automatically created on first run.
 
 ### Configuration
 
+The configuration only needs to contain settings you want to override.
+For example, to change just the editor's backward keybinding:
+
+```toml
+[keybinds.on_editor]
+backward = ["Ctrl+B"]
+```
+
+Other keybindings keep their defaults. An array replaces the corresponding
+default array, so `backward = []` disables that binding.
+
 > [!IMPORTANT]
 > The syntax in TOML configurations
 > like [default.toml](./default.toml) was revamped in v0.7.0,
