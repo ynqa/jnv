@@ -26,8 +26,8 @@ pub struct SuggestionLoadProgress {
 
 /// Store for suggestions with thread-safe access
 struct SuggestionStore {
-    /// Set of all paths extracted from JSON input
-    paths: BTreeSet<String>,
+    /// Unique paths in depth order, then lexicographically within each level.
+    paths: BTreeSet<(usize, String)>,
     progress: SuggestionLoadProgress,
 }
 
@@ -41,11 +41,38 @@ impl SharedSuggestionStore {
         let items = store
             .paths
             .iter()
+            .map(|(_, path)| path)
             .filter(|p| p.starts_with(prefix))
             .cloned()
             .collect::<Vec<_>>();
         (items, store.progress.clone())
     }
+}
+
+/// Count object keys and array indices in a path emitted by jsonz.
+/// The identity "." and the leading dot in ".[0]" are not keys.
+fn path_depth(path: &str) -> usize {
+    let mut depth = 0;
+    let mut bytes = path.bytes().peekable();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'.' if matches!(bytes.peek(), None | Some(b'[')) => {}
+            b'.' if bytes.next_if_eq(&b'"').is_some() => {
+                depth += 1;
+                // A quoted key can contain dots and brackets.
+                while let Some(ch) = bytes.next() {
+                    if ch == b'\\' {
+                        bytes.next();
+                    } else if ch == b'"' {
+                        break;
+                    }
+                }
+            }
+            b'.' | b'[' => depth += 1,
+            _ => {}
+        }
+    }
+    depth
 }
 
 /// Spawn a background loader and return shared suggestion store with task handle.
@@ -74,7 +101,7 @@ pub fn spawn_initialize(
         // Process paths in chunks to avoid holding the lock for too long
         let mut batch = Vec::with_capacity(chunk_size);
         for path in iter {
-            batch.push(path);
+            batch.push((path_depth(&path), path));
 
             if batch.len() >= chunk_size {
                 let loaded = batch.len();
@@ -309,4 +336,52 @@ pub fn start_completion_task(
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_only_path_separators() {
+        assert_eq!(path_depth("."), 0);
+        assert_eq!(path_depth(".[0][1]"), 2);
+        assert_eq!(path_depth(r#".a"b.c.d"#), 3);
+        assert_eq!(path_depth(r#"."a\"b.c".d"#), 2);
+    }
+
+    #[tokio::test]
+    async fn suggests_siblings_before_descendants_across_batches() {
+        let input = r#"{"a":{"deep":1},"b":2} {"a":{"deep":3},"aa":4}"#;
+        let (store, loader) = spawn_initialize(input, None, 2);
+        loader.await.unwrap();
+
+        let (items, progress) = store.collect_matches(".").await;
+        assert_eq!(items, [".", ".a", ".aa", ".b", ".a.deep"]);
+        assert!(progress.is_complete);
+        assert_eq!(progress.loaded_path_count, 8);
+        let (items, _) = store.collect_matches(".a").await;
+        assert_eq!(items, [".a", ".aa", ".a.deep"]);
+    }
+
+    #[tokio::test]
+    async fn ranks_array_indices_and_quoted_keys_by_level() {
+        let input = r#"[{"a.b":{"c":1},"z":2},[3],4]"#;
+        let (store, loader) = spawn_initialize(input, None, 100);
+        loader.await.unwrap();
+
+        let (items, _) = store.collect_matches(".[").await;
+        assert_eq!(
+            items,
+            [
+                ".[0]",
+                ".[1]",
+                ".[2]",
+                r#".[0]."a.b""#,
+                ".[0].z",
+                ".[1][0]",
+                r#".[0]."a.b".c"#,
+            ]
+        );
+    }
 }
