@@ -117,14 +117,6 @@ pub static DEFAULT_CONFIG: &str = include_str!("../default.toml");
 ///   - https://github.com/toml-rs/toml/issues/376
 /// - Output inline tables
 ///   - https://github.com/toml-rs/toml/issues/592
-///
-/// Also difficult to patch `Config` using only the items specified in the configuration file
-/// (Premise: To address the complexity of configurations,
-/// it assumes using a macro to avoid managing Option-wrapped structures on our side).s
-///
-/// The main challenge is that, for nested structs,
-/// it is not able to wrap every leaf field with Option<>.
-/// https://github.com/colin-kiegel/rust-derive-builder/issues/254
 #[derive(Serialize, Deserialize)]
 pub struct Config {
     pub no_hint: bool,
@@ -137,6 +129,79 @@ pub struct Config {
 
 impl Config {
     pub fn load_from(content: &str) -> anyhow::Result<Self> {
-        toml::from_str(content).map_err(Into::into)
+        let mut config: toml::Table = toml::from_str(DEFAULT_CONFIG)?;
+        merge_config(&mut config, toml::from_str(content)?);
+        config.try_into().map_err(Into::into)
+    }
+}
+
+// Merge tables recursively but replace scalar values and arrays, including empty arrays.
+fn merge_config(defaults: &mut toml::Table, overrides: toml::Table) {
+    for (key, value) in overrides {
+        match (defaults.get_mut(&key), value) {
+            (Some(toml::Value::Table(base)), toml::Value::Table(overlay)) => {
+                merge_config(base, overlay);
+            }
+            (_, value) => {
+                defaults.insert(key, value);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use promkit_widgets::core::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn a_single_keybinding_keeps_unspecified_defaults() {
+        let defaults: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        let config =
+            Config::load_from("[keybinds.on_editor.on_completion]\ndown = [\"Ctrl+N\"]\n").unwrap();
+        assert_eq!(
+            config.keybinds.on_editor.on_completion.down,
+            HashSet::from([Event::Key(KeyEvent::new(
+                KeyCode::Char('n'),
+                KeyModifiers::CONTROL,
+            ))]),
+        );
+        assert_eq!(
+            config.keybinds.on_editor.on_completion.up,
+            defaults.keybinds.on_editor.on_completion.up,
+        );
+        assert_eq!(
+            config.keybinds.on_editor.backward,
+            defaults.keybinds.on_editor.backward,
+        );
+        assert_eq!(config.keybinds.exit, defaults.keybinds.exit);
+        assert_eq!(config.no_hint, defaults.no_hint);
+    }
+
+    #[test]
+    fn explicitly_empty_keybinding_disables_the_default() {
+        let config = Config::load_from("[keybinds]\nexit = []\n").unwrap();
+        assert!(config.keybinds.exit.is_empty());
+    }
+
+    #[test]
+    fn loading_the_full_bundled_config_does_not_change_it() {
+        let defaults: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        let loaded = Config::load_from(DEFAULT_CONFIG).unwrap();
+        assert_eq!(loaded.keybinds.exit, defaults.keybinds.exit);
+        assert_eq!(
+            loaded.keybinds.on_editor.backward,
+            defaults.keybinds.on_editor.backward
+        );
+        assert_eq!(
+            loaded.keybinds.on_json_viewer.down,
+            defaults.keybinds.on_json_viewer.down
+        );
+        assert_eq!(loaded.json.max_streams, defaults.json.max_streams);
+    }
+
+    #[test]
+    fn invalid_override_is_not_replaced_by_the_default() {
+        assert!(Config::load_from("[keybinds]\nexit = 42\n").is_err());
     }
 }
